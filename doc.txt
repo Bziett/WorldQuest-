@@ -1,0 +1,320 @@
+WORDQUEST SUPABASE V1 - REQUIRED CHANGES
+=======================================
+
+1. AUTO NORMALIZE ANSWER
+------------------------
+
+PROBLEM:
+- questions.answer_normalized đang phải nhập thủ công.
+- Dễ mismatch giữa answer và answer_normalized.
+- Seed hiện đang duplicate dữ liệu.
+
+CURRENT:
+answer = 'hello'
+answer_normalized = 'hello'
+
+SOLUTION:
+- Tạo function normalize_text().
+- Tạo trigger auto normalize trước insert/update.
+
+SQL:
+
+create or replace function public.normalize_text(input text)
+returns text as $$
+begin
+  return lower(trim(regexp_replace(input, '\s+', ' ', 'g')));
+end;
+$$ language plpgsql immutable;
+
+create or replace function public.set_question_answer_normalized()
+returns trigger as $$
+begin
+  new.answer_normalized = public.normalize_text(new.answer);
+  return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists trg_questions_normalize_answer on public.questions;
+
+create trigger trg_questions_normalize_answer
+before insert or update of answer on public.questions
+for each row execute function public.set_question_answer_normalized();
+
+OPTIONAL:
+- Sau này có thể remove answer_normalized khỏi seed insert.
+
+
+==================================================
+
+
+2. ADD MODE CONSTRAINT
+----------------------
+
+PROBLEM:
+- questions.mode là text tự do.
+- game_sessions.mode cũng là text tự do.
+- Có thể bị typo:
+  'batle'
+  'bosss'
+  'sped'
+
+CURRENT VALID VALUES:
+- battle
+- boss
+- speed
+
+SOLUTION:
+- Add CHECK constraint.
+
+SQL:
+
+alter table public.questions
+drop constraint if exists questions_mode_check;
+
+alter table public.questions
+add constraint questions_mode_check
+check (
+  mode in ('battle', 'boss', 'speed')
+);
+
+alter table public.game_sessions
+drop constraint if exists game_sessions_mode_check;
+
+alter table public.game_sessions
+add constraint game_sessions_mode_check
+check (
+  mode in ('battle', 'boss', 'speed')
+);
+
+
+==================================================
+
+
+4. ADD ECONOMY + INVENTORY SYSTEM
+---------------------------------
+
+PROBLEM:
+- Chưa có currency system.
+- Chưa có inventory.
+- Không thể mở rộng:
+  - shop
+  - booster
+  - cosmetic
+  - reward system
+
+STEP 1 - ADD CURRENCY TO PROFILES
+
+SQL:
+
+alter table public.profiles
+add column if not exists coins integer not null default 0;
+
+alter table public.profiles
+add column if not exists gems integer not null default 0;
+
+
+STEP 2 - CREATE ITEMS TABLE
+
+SQL:
+
+create table if not exists public.items (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  name text not null,
+  description text,
+  item_type text not null,
+  price_coins integer not null default 0,
+  price_gems integer not null default 0,
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+
+  constraint items_type_check check (
+    item_type in (
+      'booster',
+      'cosmetic',
+      'powerup'
+    )
+  )
+);
+
+
+STEP 3 - CREATE INVENTORY TABLE
+
+SQL:
+
+create table if not exists public.inventory (
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  item_id uuid not null references public.items(id) on delete cascade,
+  quantity integer not null default 1,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+
+  primary key (profile_id, item_id)
+);
+
+
+STEP 4 - ENABLE RLS
+
+SQL:
+
+alter table public.items enable row level security;
+alter table public.inventory enable row level security;
+
+
+STEP 5 - ITEMS READ POLICY
+
+SQL:
+
+drop policy if exists "items_read_auth" on public.items;
+
+create policy "items_read_auth"
+on public.items for select
+using (auth.role() = 'authenticated');
+
+
+STEP 6 - INVENTORY OWNERSHIP POLICY
+
+SQL:
+
+drop policy if exists "inventory_all_own" on public.inventory;
+
+create policy "inventory_all_own"
+on public.inventory for all
+using (auth.uid() = profile_id)
+with check (auth.uid() = profile_id);
+
+
+STEP 7 - GRANTS
+
+SQL:
+
+grant select on public.items to authenticated;
+
+grant select, insert, update
+on public.inventory
+to authenticated;
+
+
+==================================================
+
+
+5. IMPROVE payload_json STRUCTURE
+---------------------------------
+
+PROBLEM:
+- payload_json hiện chưa có format chuẩn.
+- Chỉ đang dùng:
+  {
+    "choices": [...]
+  }
+
+CURRENT EXAMPLE:
+{
+  "choices": [
+    "hello",
+    "goodbye",
+    "thanks",
+    "sorry"
+  ]
+}
+
+RECOMMENDED FORMAT:
+
+{
+  "type": "multiple_choice",
+  "choices": [
+    "hello",
+    "goodbye",
+    "thanks",
+    "sorry"
+  ],
+  "time_limit": 15,
+  "hint": "Greeting word"
+}
+
+BENEFITS:
+- Hỗ trợ nhiều question types.
+- Dễ mở rộng:
+  - image question
+  - audio question
+  - drag drop
+  - timed question
+  - matching pair
+
+STEP 1 - ENSURE payload_json IS OBJECT
+
+SQL:
+
+alter table public.questions
+drop constraint if exists questions_payload_json_check;
+
+alter table public.questions
+add constraint questions_payload_json_check
+check (
+  payload_json is null
+  or jsonb_typeof(payload_json) = 'object'
+);
+
+
+STEP 2 - VALIDATE choices FIELD
+
+SQL:
+
+alter table public.questions
+drop constraint if exists questions_choices_check;
+
+alter table public.questions
+add constraint questions_choices_check
+check (
+  payload_json is null
+  or not (payload_json ? 'choices')
+  or jsonb_typeof(payload_json -> 'choices') = 'array'
+);
+
+
+==================================================
+
+
+WHERE TO PUT THESE CHANGES
+--------------------------
+
+Recommended order in supabase_v1.sql:
+
+1. Tables
+2. Indexes
+3. Trigger helpers
+4. NEW normalize trigger
+5. NEW constraints
+6. RLS
+7. Grants
+8. Seed
+
+Economy/inventory tables:
+- Add after daily_speedrun table.
+
+RLS + grants:
+- Add near existing RLS/grants sections.
+
+
+==================================================
+
+
+FUTURE RECOMMENDED FEATURES
+---------------------------
+
+NOT REQUIRED NOW BUT GOOD FOR V2:
+
+- achievements
+- daily missions
+- leaderboard
+- shop
+- reward chest
+- xp leveling formula
+- streak reward
+- avatar cosmetics
+- item usage history
+- purchase history
+- seasonal events
+- admin CMS
+- analytics tables
